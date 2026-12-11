@@ -131,6 +131,18 @@ static void ameLC_enableBuiltinJIT(NSData *pairingData,
 /// discovery in the guest process and maps the guest PlugIns appex (matched
 /// by bundle identifier) onto its LiveProcess, so the helper runs in a
 /// separate process and can attach to this (host) process.
+/// NSExtension (host side) is private API on iOS -- not in the SDK.
+/// Declare the minimal interface and resolve the class at runtime;
+/// LiveContainer's guest hooks dlopen ExtensionFoundation and hook
+/// PKHost discovery underneath it.
+@protocol AmeLCNSExtension <NSObject>
++ (id)extensionWithIdentifier:(NSString *)identifier error:(NSError **)error;
+@property(nonatomic, copy) void (^requestCancellationBlock)(void);
+@property(nonatomic, copy) void (^requestCompletionBlock)(NSArray *items);
+- (void)beginExtensionRequestWithInputItems:(NSArray *)inputItems
+                                 completion:(void (^)(NSUUID *requestIdentifier))completion;
+@end
+
 static BOOL ameLC_helperAppexExists(void) {
     NSString *path = [NSBundle.mainBundle.bundlePath
         stringByAppendingPathComponent:@"PlugIns/PrismaLCJITHelper.appex"];
@@ -153,10 +165,19 @@ static void ameLC_enableBuiltinJIT(NSData *pairingData,
     [request writeToFile:[docs stringByAppendingPathComponent:
         @"PrismaLCJIT-request.plist"] atomically:YES];
 
+    Class extensionClass = NSClassFromString(@"NSExtension");
+    if (!extensionClass) {
+        dlopen("/System/Library/Frameworks/ExtensionFoundation.framework/ExtensionFoundation",
+               RTLD_LAZY | RTLD_GLOBAL);
+        dlopen("/System/Library/PrivateFrameworks/PlugInKit.framework/PlugInKit",
+               RTLD_LAZY | RTLD_GLOBAL);
+        extensionClass = NSClassFromString(@"NSExtension");
+    }
     NSError *error = nil;
-    NSExtension *extension = [NSExtension
-        extensionWithIdentifier:@"com.prisma-devs.prisma2.LCJITHelper"
-                          error:&error];
+    id<AmeLCNSExtension> extension = extensionClass
+        ? [extensionClass extensionWithIdentifier:@"com.prisma-devs.prisma2.LCJITHelper"
+                                            error:&error]
+        : nil;
     if (!extension) {
         NSLog(@"[JIT] LC helper: extensionWithIdentifier failed: %@", error);
         completion(NO, [NSString stringWithFormat:
@@ -167,7 +188,7 @@ static void ameLC_enableBuiltinJIT(NSData *pairingData,
     }
 
     __block BOOL delivered = NO;
-    __block NSExtension *keepAlive = extension;
+    __block id<AmeLCNSExtension> keepAlive = extension;
     __block dispatch_source_t pollTimer = dispatch_source_create(
         DISPATCH_SOURCE_TYPE_TIMER, 0, 0, dispatch_get_main_queue());
     void (^deliver)(BOOL, NSString *) = ^(BOOL success, NSString *message) {
