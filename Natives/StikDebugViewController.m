@@ -57,6 +57,10 @@ static BOOL ame293_hasGetTaskAllow(void);
 /// Task306：spawn 可行性门（见 ame294 区实现注释）——SideStore/AltStore
 /// 直装无 no-sandbox/dynamic-codesigning entitlement 时 builtin 派生轨结构性必死。
 static BOOL ame306_spawnDerivable(void);
+/// LiveContainer classic-NSExtension helper track (fork addition).
+static BOOL ameLC_helperAppexExists(void);
+static void ameLC_enableBuiltinJIT(NSData *pairingData,
+                                   void (^completion)(BOOL success, NSString *message));
 
 + (Ame291JITSetupState)ame291_setupState {
     if (@available(iOS 17.4, *)) {
@@ -122,6 +126,110 @@ static BOOL ame306_spawnDerivable(void);
 
 #pragma mark - 内置轨共享助手（Task294）
 
+/// LiveContainer Helper Process Support track (fork addition): classic
+/// NSExtension twin of the ExtensionFoundation helper. LC hooks PKHost
+/// discovery in the guest process and maps the guest PlugIns appex (matched
+/// by bundle identifier) onto its LiveProcess, so the helper runs in a
+/// separate process and can attach to this (host) process.
+static BOOL ameLC_helperAppexExists(void) {
+    NSString *path = [NSBundle.mainBundle.bundlePath
+        stringByAppendingPathComponent:@"PlugIns/PrismaLCJITHelper.appex"];
+    return [NSFileManager.defaultManager fileExistsAtPath:path];
+}
+
+static void ameLC_enableBuiltinJIT(NSData *pairingData,
+                                   void (^completion)(BOOL success, NSString *message)) {
+    NSString *docs = NSSearchPathForDirectoriesInDomains(
+        NSDocumentDirectory, NSUserDomainMask, YES).firstObject;
+    NSString *resultPath = [docs stringByAppendingPathComponent:
+        @"PrismaLCJIT-result.plist"];
+    [NSFileManager.defaultManager removeItemAtPath:resultPath error:NULL];
+    NSDictionary *request = @{
+        @"targetPID": @(getpid()),
+        @"pairingData": [pairingData base64EncodedStringWithOptions:0],
+    };
+    // Fallback IPC: if input items are not forwarded intact through
+    // LiveProcess, the helper reads this file from the guest container.
+    [request writeToFile:[docs stringByAppendingPathComponent:
+        @"PrismaLCJIT-request.plist"] atomically:YES];
+
+    NSError *error = nil;
+    NSExtension *extension = [NSExtension
+        extensionWithIdentifier:@"com.prisma-devs.prisma2.LCJITHelper"
+                          error:&error];
+    if (!extension) {
+        NSLog(@"[JIT] LC helper: extensionWithIdentifier failed: %@", error);
+        completion(NO, [NSString stringWithFormat:
+            @"[lc-helper] cannot start helper extension: %@ "
+             "(LiveContainer Helper Process Support ON? fullscreen launch?)",
+            error.localizedDescription ?: @"unknown error"]);
+        return;
+    }
+
+    __block BOOL delivered = NO;
+    __block NSExtension *keepAlive = extension;
+    __block dispatch_source_t pollTimer = dispatch_source_create(
+        DISPATCH_SOURCE_TYPE_TIMER, 0, 0, dispatch_get_main_queue());
+    void (^deliver)(BOOL, NSString *) = ^(BOOL success, NSString *message) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            if (delivered) return;
+            delivered = YES;
+            if (pollTimer) {
+                dispatch_source_cancel(pollTimer);
+                pollTimer = nil;
+            }
+            keepAlive = nil;
+            BOOL effectiveSuccess = success || isJITEnabled(YES);
+            if (effectiveSuccess) ame294_builtinScriptCompleted = YES;
+            NSLog(@"[JIT] LC helper deliver success=%d message=%@",
+                  effectiveSuccess, message ?: @"");
+            completion(effectiveSuccess, message ?: @"");
+        });
+    };
+
+    extension.requestCancellationBlock = ^{
+        deliver(NO, @"[lc-helper] extension request cancelled "
+                     "(Helper Process Support ON? fullscreen launch?)");
+    };
+    extension.requestCompletionBlock = ^(NSArray *items) {
+        NSDictionary *userInfo = [items.firstObject userInfo];
+        BOOL success = [userInfo[@"success"] boolValue];
+        NSString *message = userInfo[@"message"];
+        deliver(success, [message isKindOfClass:NSString.class] ? message
+                         : @"[lc-helper] helper finished without a message");
+    };
+
+    NSDate *started = [NSDate date];
+    dispatch_source_set_timer(pollTimer, DISPATCH_TIME_NOW,
+        250 * NSEC_PER_MSEC, 50 * NSEC_PER_MSEC);
+    dispatch_source_set_event_handler(pollTimer, ^{
+        if (isJITEnabled(YES)) {
+            deliver(YES, localize(@"ame293.jit.builtin_ok", nil));
+            return;
+        }
+        NSDictionary *result = [NSDictionary dictionaryWithContentsOfFile:resultPath];
+        if (result) {
+            deliver([result[@"success"] boolValue],
+                    result[@"message"] ?: @"[lc-helper] helper finished");
+            return;
+        }
+        if ([started timeIntervalSinceNow] < -180) {
+            deliver(NO, @"[lc-helper] timed out waiting for helper "
+                         "(Helper Process Support ON? fullscreen? LocalDevVPN ON?)");
+        }
+    });
+    dispatch_resume(pollTimer);
+
+    NSExtensionItem *item = [NSExtensionItem new];
+    item.userInfo = request;
+    NSLog(@"[JIT] LC helper: beginExtensionRequest pid=%d pairing=%zu bytes",
+          getpid(), (unsigned long)pairingData.length);
+    [extension beginExtensionRequestWithInputItems:@[item]
+                                        completion:^(NSUUID *requestIdentifier) {
+        NSLog(@"[JIT] LC helper: request started %@", requestIdentifier);
+    }];
+}
+
 /// 协调器加载（dispatch_once 幂等，成功后不 dlclose——后续调用复用）。失败
 /// 带 dlerror 取证进 latestlog（宿主进程内 NSLog 直接可见，下轮装机可定位
 /// “无法开启 JIT”卡在 dlopen 还是发现还是 XPC）。
@@ -158,7 +266,16 @@ static BOOL ame306_spawnDerivable(void);
         //   （EXKit Code=19 / posix_spawn errno=2 / fork errno=1），builtin
         //   可用性直接回 NO：auto 模式直通 stikjit:// 深链，不再做注定
         //   失败的内置尝试（装机 2c6458a/c3e70c5 两代实锤）。
-        if (ame302_isLiveContainerGuest()) return NO;
+        if (ame302_isLiveContainerGuest()) {
+            // Fork addition: LC Helper Process Support classic-NSExtension
+            // track -- available when the LC helper appex is embedded and a
+            // pairing file is imported. Spawn/get-task-allow gates do not
+            // apply: the helper runs in LC's LiveProcess and attaches to
+            // the (development-signed) host process.
+            if (!ameLC_helperAppexExists()) return NO;
+            [StikDebugEngine.sharedEngine synchronizePairingFileFromDocuments:nil];
+            return StikDebugEngine.sharedEngine.hasPairingFile;
+        }
         // ★ Task306：非越狱直装（SideStore/AltStore）spawn 结构性必死短路
         //   （IMG_0449 直装实测 rc=1 errno=2 + Task43 shaderc 真机恒 EPERM
         //   先例）——auto 模式继续直通 stikjit:// 深链，不再做注定失败的
@@ -182,8 +299,30 @@ static BOOL ame306_spawnDerivable(void);
     if (@available(iOS 26.0, *)) {
         // ★ Task302：LC guest 如实报错（不再给误导性重签建议）
         if (ame302_isLiveContainerGuest()) {
-            NSLog(@"[JIT] Task302 gate: LiveContainer guest -- builtin spawn tracks structurally unavailable (EXKit Code=19 / spawn errno=2 / fork errno=1)");
-            completion(NO, localize(@"ame302.jit.lc_guest", nil));
+            // Fork addition: LC classic-NSExtension helper track.
+            if (!ameLC_helperAppexExists()) {
+                NSLog(@"[JIT] LC helper gate: PrismaLCJITHelper.appex missing from PlugIns");
+                completion(NO, localize(@"ame302.jit.lc_guest", nil));
+                return;
+            }
+            [StikDebugEngine.sharedEngine synchronizePairingFileFromDocuments:nil];
+            NSData *lcPairingData = [NSData dataWithContentsOfFile:
+                StikDebugEngine.sharedEngine.pairingFilePath];
+            if (lcPairingData.length == 0) {
+                NSLog(@"[JIT] LC helper gate: pairing file missing/empty");
+                completion(NO, localize(@"ame291.jit.pairing_empty", nil));
+                return;
+            }
+            if (![NSPropertyListSerialization propertyListWithData:lcPairingData
+                                                           options:0
+                                                            format:NULL
+                                                             error:NULL]) {
+                completion(NO, @"[pairing] not a plist -- re-import a real .mobiledevicepairing file");
+                return;
+            }
+            NSLog(@"[JIT] LC helper track start (pid=%d, pairing=%zu bytes)",
+                  getpid(), (unsigned long)lcPairingData.length);
+            ameLC_enableBuiltinJIT(lcPairingData, completion);
             return;
         }
         // ★ Task306：非越狱直装 spawn 必死如实报错（不再走注定失败的
@@ -574,11 +713,19 @@ static BOOL ame306_spawnDerivable(void) {
         //   转圈无果的根因）。get-task-allow 门禁对 LC 宿主签名同样无意义
         //   （宿主是开发签，能过门但轨还是死的），一并跳过。
         if (ame302_isLiveContainerGuest()) {
-            NSLog(@"[JIT] Task322: LC guest -- JIT page skips builtin gates (structurally dead), straight handoff to StikDebug");
-            [self ame291_handoffToStikDebug];
-            return;
+            // Fork addition: with the LC helper appex embedded and a
+            // pairing file imported, run the builtin track in-page;
+            // otherwise keep the Task322 straight handoff to StikDebug.
+            [StikDebugEngine.sharedEngine synchronizePairingFileFromDocuments:nil];
+            if (!ameLC_helperAppexExists() ||
+                !StikDebugEngine.sharedEngine.hasPairingFile) {
+                NSLog(@"[JIT] Task322: LC guest without LC helper/pairing -- straight handoff to StikDebug");
+                [self ame291_handoffToStikDebug];
+                return;
+            }
+            NSLog(@"[JIT] LC guest with LC helper + pairing -- builtin track in-page");
         }
-        if (!ame293_hasGetTaskAllow()) {
+        if (!ame302_isLiveContainerGuest() && !ame293_hasGetTaskAllow()) {
             [self ame291_showDialog:localize(@"ame293.jit.gettask_fail_title", nil)
                             message:localize(@"ame293.jit.gettask_fail", nil)];
             return;

@@ -130,9 +130,12 @@ static BOOL gPL355GateInFlight = NO;
         if ([ame134_enabler isEqualToString:@"builtin"]) {
             // ★ Task322：LC guest 下显式 builtin 同样降级深链（Task302 结构性
             //   全死，显式留守 = 门禁弹窗 + 120s 空等，游戏起不来）
-            ame294_useBuiltin = !ame302_isLiveContainerGuest();
+            // Fork addition: explicit builtin under LC guest uses the
+            // classic-NSExtension helper track when available
+            // (Helper Process Support); otherwise degrade to deep link.
+            ame294_useBuiltin = !ame302_isLiveContainerGuest() || ame294_builtinAvail;
             if (!ame294_useBuiltin) {
-                NSLog(@"[JIT] [Gate] Task322: explicit builtin under LC guest structurally dead -- degrading to deep link");
+                NSLog(@"[JIT] [Gate] Task322: explicit builtin under LC guest without LC helper/pairing -- degrading to deep link");
             }
         } else if ([ame134_enabler isEqualToString:@"auto"] && !ame134_isTrollStore) {
             ame294_useBuiltin = ame294_builtinAvail;

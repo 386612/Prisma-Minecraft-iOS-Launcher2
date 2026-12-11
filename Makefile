@@ -986,6 +986,30 @@ else
 			$(JIT_APP_SRC)/integration/Shared/PrismaJITXPC.swift \
 			$(JIT_APP_SRC)/integration/Helper/PrismaJITDirect.swift \
 			|| exit 1
+		# Fork addition: LiveContainer classic-NSExtension helper appex
+		# executable -- same StikJIT source set, entry point is an
+		# NSExtensionRequestHandling principal class (no ExtensionFoundation).
+		$(JIT_SWIFTC) -O \
+			-sdk '$(JIT_SDK)' -target arm64-apple-ios26.0 \
+			-I $(JIT_APP_SRC)/idevice -I $(JIT_APP_SRC)/iokit \
+			-Xlinker -force_load -Xlinker $(JIT_APP_SRC)/idevice/libidevice_ffi.a \
+			-Xlinker -dead_strip \
+			-framework JavaScriptCore -framework Network -framework Security \
+			-framework CFNetwork -framework SystemConfiguration -framework IOKit \
+			-o $(JIT_STAGING)/PrismaLCJITHelper \
+			$(JIT_APP_SRC)/Sources/BundledScript.swift \
+			$(JIT_APP_SRC)/Sources/DDISession.swift \
+			$(JIT_APP_SRC)/Sources/DeveloperDiskImageService.swift \
+			$(JIT_APP_SRC)/Sources/EndpointProbe.swift \
+			$(JIT_APP_SRC)/Sources/IdeviceFFI.swift \
+			$(JIT_APP_SRC)/Sources/JITSession.swift \
+			$(JIT_APP_SRC)/Sources/ProcessInfo+TXM.swift \
+			$(JIT_APP_SRC)/Sources/ScriptRunner.swift \
+			$(JIT_APP_SRC)/Sources/StikJIT.swift \
+			$(JIT_APP_SRC)/Sources/StikJITError.swift \
+			$(JIT_APP_SRC)/Sources/SynchronousDDIDownloader.swift \
+			$(JIT_APP_SRC)/integration/Helper/PrismaLCJITHelper.swift \
+			|| exit 1
 	mkdir -p $(JIT_STAGING)/Resources
 	cp $(JIT_APP_SRC)/Resources/universal.js $(JIT_APP_SRC)/Resources/legacy.js $(JIT_STAGING)/Resources/ || exit 1
 	echo '[Prisma v$(VERSION)] jit_helper - build ok'
@@ -1120,6 +1144,16 @@ payload: native dep_mg java jre assets dep_shader_shims dep_openal_shim dep_mith
 		cp $(JIT_STAGING)/libPrismaJITCoordinator.dylib $(OUTPUTDIR)/Payload/AngelAuraAmethyst.app/Frameworks/ || exit 1; \
 		ldid -S $(OUTPUTDIR)/Payload/AngelAuraAmethyst.app/Frameworks/libPrismaJITCoordinator.dylib; \
 		chmod 755 $(OUTPUTDIR)/Payload/AngelAuraAmethyst.app/Frameworks/libPrismaJITCoordinator.dylib; \
+		if [ -f '$(JIT_STAGING)/PrismaLCJITHelper' ]; then \
+			mkdir -p $(OUTPUTDIR)/Payload/AngelAuraAmethyst.app/PlugIns/PrismaLCJITHelper.appex; \
+			cp $(JIT_STAGING)/PrismaLCJITHelper $(OUTPUTDIR)/Payload/AngelAuraAmethyst.app/PlugIns/PrismaLCJITHelper.appex/PrismaLCJITHelper || exit 1; \
+			cp $(SOURCEDIR)/Natives/stikjit/integration/Helper/PrismaLCJITHelper-Info.plist $(OUTPUTDIR)/Payload/AngelAuraAmethyst.app/PlugIns/PrismaLCJITHelper.appex/Info.plist || exit 1; \
+			cp $(JIT_STAGING)/Resources/universal.js $(JIT_STAGING)/Resources/legacy.js $(OUTPUTDIR)/Payload/AngelAuraAmethyst.app/PlugIns/PrismaLCJITHelper.appex/ || exit 1; \
+			ldid -S $(OUTPUTDIR)/Payload/AngelAuraAmethyst.app/PlugIns/PrismaLCJITHelper.appex/PrismaLCJITHelper; \
+			ldid -S $(OUTPUTDIR)/Payload/AngelAuraAmethyst.app/PlugIns/PrismaLCJITHelper.appex || echo '[Prisma v$(VERSION)] payload - WARN: LC helper appex bundle seal failed (continuing)'; \
+			chmod 755 $(OUTPUTDIR)/Payload/AngelAuraAmethyst.app/PlugIns/PrismaLCJITHelper.appex/PrismaLCJITHelper; \
+			echo '[Prisma v$(VERSION)] payload - LC JIT helper embedded (PlugIns/PrismaLCJITHelper.appex)'; \
+		fi; \
 		echo '[Prisma v$(VERSION)] payload - JIT helper embedded (PlugIns/ single copy -- Task304 SideStore bundle-id mismatch fix)'; \
 	else \
 		echo '[Prisma v$(VERSION)] payload - JIT helper staging missing, embedding skipped (deep-link fallback)'; \
