@@ -46,6 +46,18 @@
 @property(nonatomic, copy) NSString *lastStatus;
 @end
 
+/// NSExtension (host side) is private API on iOS -- not in the SDK.
+/// Declare the minimal interface and resolve the class at runtime;
+/// LiveContainer's guest hooks dlopen ExtensionFoundation and hook
+/// PKHost discovery underneath it.
+@protocol AmeLCNSExtension <NSObject>
++ (id)extensionWithIdentifier:(NSString *)identifier error:(NSError **)error;
+@property(nonatomic, copy) void (^requestCancellationBlock)(void);
+@property(nonatomic, copy) void (^requestCompletionBlock)(NSArray *items);
+- (void)beginExtensionRequestWithInputItems:(NSArray *)inputItems
+                                 completion:(void (^)(NSUUID *requestIdentifier))completion;
+@end
+
 @implementation StikDebugViewController
 
 /// Task294：会话级内置轨祝福标记（见头文件注释）
@@ -131,18 +143,6 @@ static void ameLC_enableBuiltinJIT(NSData *pairingData,
 /// discovery in the guest process and maps the guest PlugIns appex (matched
 /// by bundle identifier) onto its LiveProcess, so the helper runs in a
 /// separate process and can attach to this (host) process.
-/// NSExtension (host side) is private API on iOS -- not in the SDK.
-/// Declare the minimal interface and resolve the class at runtime;
-/// LiveContainer's guest hooks dlopen ExtensionFoundation and hook
-/// PKHost discovery underneath it.
-@protocol AmeLCNSExtension <NSObject>
-+ (id)extensionWithIdentifier:(NSString *)identifier error:(NSError **)error;
-@property(nonatomic, copy) void (^requestCancellationBlock)(void);
-@property(nonatomic, copy) void (^requestCompletionBlock)(NSArray *items);
-- (void)beginExtensionRequestWithInputItems:(NSArray *)inputItems
-                                 completion:(void (^)(NSUUID *requestIdentifier))completion;
-@end
-
 static BOOL ameLC_helperAppexExists(void) {
     NSString *path = [NSBundle.mainBundle.bundlePath
         stringByAppendingPathComponent:@"PlugIns/PrismaLCJITHelper.appex"];
